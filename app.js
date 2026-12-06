@@ -2,7 +2,7 @@
 'use strict';
 
 (() => {
-  // GOOD DOCS v5.5
+  // GOOD DOCS v6.0
   const $ = id => document.getElementById(id);
   const cloud = window.GoodDocsCloud;
 
@@ -14,6 +14,7 @@
     current: null,
     mode: 'empty',
     connected: false,
+    hasCache: false,
     dirty: false,
     blocked: false,
     saving: false,
@@ -27,7 +28,83 @@
   let toastTimer = null;
   let selectedWord = '';
   let selectedDictCell = null;
+  let syncing = false;
+  let persistRequested = false;
   const collapsedFolders = new Set();
+
+  // ==========================================
+  // LOCAL INDEXEDDB CACHE
+  // ==========================================
+
+  const localCache = (() => {
+    const DB_NAME = 'good-docs-cache';
+    const STORE_NAME = 'snapshots';
+    const KEY = 'latest';
+
+    function openDB() {
+      return new Promise((resolve, reject) => {
+        if (!('indexedDB' in window)) {
+          return reject(new Error('IndexedDB unavailable'));
+        }
+        const req = indexedDB.open(DB_NAME, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(STORE_NAME)) {
+            db.createObjectStore(STORE_NAME);
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    async function read() {
+      try {
+        const db = await openDB();
+        return await new Promise((resolve, reject) => {
+          const tx = db.transaction(STORE_NAME, 'readonly');
+          const req = tx.objectStore(STORE_NAME).get(KEY);
+          req.onsuccess = () => resolve(req.result || null);
+          req.onerror = () => reject(req.error);
+          tx.oncomplete = () => db.close();
+        });
+      } catch {
+        return null;
+      }
+    }
+
+    async function write(snapshot) {
+      try {
+        if (!persistRequested && navigator.storage?.persist) {
+          persistRequested = true;
+          navigator.storage.persist().catch(() => {});
+        }
+        const db = await openDB();
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(STORE_NAME, 'readwrite');
+          tx.objectStore(STORE_NAME).put({
+            notes: snapshot.notes,
+            folders: snapshot.folders,
+            dictionary: snapshot.dictionary,
+            revision: snapshot.revision,
+            updatedAt: Date.now()
+          }, KEY);
+          tx.oncomplete = () => {
+            db.close();
+            resolve();
+          };
+          tx.onerror = () => {
+            db.close();
+            reject(tx.error);
+          };
+        });
+      } catch {
+        // Ignore storage quota or private-mode restrictions.
+      }
+    }
+
+    return { read, write };
+  })();
 
   // ==========================================
   // COMMON HELPERS
@@ -51,13 +128,32 @@
     $('syncLabel').textContent = message;
   }
 
+  function canEdit() {
+    return st.connected && !st.blocked;
+  }
+
   function enable(ready) {
-    for (const id of ['newNote', 'newFolder']) {
+    for (const id of [
+      'newNote',
+      'newFolder',
+      'renameNote',
+      'deleteNote',
+      'noteBold',
+      'noteItalic',
+      'noteUnderline',
+      'noteIncrease',
+      'noteDecrease',
+      'noteTextGreen',
+      'noteTextOrange',
+      'noteTextReset',
+      'editToggle'
+    ]) {
       $(id).disabled = !ready;
     }
     $('noteTitle').disabled = !ready;
     $('noteEditor').contentEditable = ready ? 'true' : 'false';
-    $('dictionaryNav').disabled = !ready;
+    $('dictionaryNav').disabled = !(ready || st.hasCache);
+    list();
   }
 
   function closeSidebar() {
@@ -451,6 +547,7 @@
         btn.className = 'folder-action';
         btn.textContent = symbol;
         btn.title = title;
+        btn.disabled = !canEdit();
         btn.setAttribute('aria-label', title);
         btn.onclick = callback;
         return btn;
@@ -561,6 +658,7 @@
   // ==========================================
 
   function mark() {
+    if (!canEdit()) return;
     st.seq++;
     st.dirty = true;
 
@@ -577,7 +675,7 @@
   async function saveNow() {
     clearTimeout(timer);
 
-    if (!st.connected || !st.dirty || st.blocked) return;
+    if (!canEdit() || !st.dirty) return;
 
     if (st.saving) {
       timer = setTimeout(saveNow, 1000);
@@ -600,6 +698,11 @@
       const revision = await cloud.save(snapshot, st.revision);
       st.revision = revision;
 
+      localCache.write({
+        ...snapshot,
+        revision
+      });
+
       if (st.seq === savedSeq) {
         st.dirty = false;
         status('Đã đồng bộ Google Sheets ✓');
@@ -608,7 +711,10 @@
         timer = setTimeout(saveNow, 250);
       }
     } catch (e) {
-      if (e.conflict) st.blocked = true;
+      if (e.conflict) {
+        st.blocked = true;
+        enable(false);
+      }
 
       status(e.conflict
         ? 'Xung đột dữ liệu — cần tải lại'
@@ -620,14 +726,14 @@
     }
   }
 
-  function applyData(data) {
+  function applyData(data, { connected = true } = {}) {
     Object.assign(st, {
       notes: Array.isArray(data.notes) ? data.notes : [],
       folders: Array.isArray(data.folders) ? data.folders : [],
       dictionary: Array.isArray(data.dictionary)
         ? data.dictionary : [],
       revision: data.revision,
-      connected: true,
+      connected,
       dirty: false,
       blocked: false
     });
@@ -646,19 +752,87 @@
     }
   }
 
-  async function connect() {
-    try {
-      status('Đang kết nối cơ sở dữ liệu...');
-      await cloud.connect();
-      const data = await cloud.load();
+  async function syncWithServer({ silent = false } = {}) {
+    if (syncing) return;
+    syncing = true;
 
-      applyData(data);
+    let cached = null;
+
+    try {
+      if (!st.hasCache) {
+        cached = await localCache.read();
+        if (cached &&
+            Array.isArray(cached.notes) &&
+            Array.isArray(cached.dictionary)) {
+          st.hasCache = true;
+          applyData(cached, { connected: false });
+          enable(false);
+        }
+      }
+
+      const knownRevision = st.hasCache
+        ? (cached ? cached.revision : st.revision)
+        : undefined;
+
+      if (!silent) {
+        status(st.hasCache
+          ? 'Đang kiểm tra đồng bộ...'
+          : 'Đang kết nối cơ sở dữ liệu...');
+      }
+
+      await cloud.connect();
+      const data = await cloud.load(knownRevision);
+
+      if (data.unchanged) {
+        st.connected = true;
+        st.blocked = false;
+        st.revision = data.revision;
+        enable(true);
+        status('Đã đồng bộ (bộ nhớ đệm) ✓');
+        return;
+      }
+
+      if (st.dirty || st.editDictionary) {
+        st.blocked = true;
+        enable(false);
+        status('Có bản mới trên server — cần tải lại');
+        toast('Dữ liệu trên server đã thay đổi từ thiết bị khác.');
+        return;
+      }
+
+      st.hasCache = true;
+      applyData(data, { connected: true });
       enable(true);
+      await localCache.write({
+        notes: st.notes,
+        folders: st.folders,
+        dictionary: st.dictionary,
+        revision: st.revision
+      });
       status('Đã đồng bộ Google Sheets ✓');
+
+      if (silent) {
+        toast('Đã cập nhật dữ liệu mới từ Google Sheets.');
+      }
     } catch (e) {
-      status('Không tải được dữ liệu');
-      toast(e.message || 'Lỗi kết nối');
+      if (st.hasCache) {
+        st.connected = false;
+        enable(false);
+        status('Đang ngoại tuyến — chỉ đọc từ bộ nhớ đệm');
+        if (!silent) {
+          toast('Không kết nối được server. Đang xem bản lưu tạm (chỉ đọc).');
+        }
+      } else {
+        status('Không tải được dữ liệu');
+        toast(e.message || 'Lỗi kết nối');
+      }
+    } finally {
+      syncing = false;
     }
+  }
+
+  async function connect() {
+    await syncWithServer({ silent: false });
   }
 
   // ==========================================
@@ -687,8 +861,8 @@
   }
 
   function renameFolder(id) {
-    if (st.blocked)
-      return toast('Cần tải lại dữ liệu trước khi sửa.');
+    if (!canEdit())
+      return toast('Chưa thể chỉnh sửa dữ liệu.');
 
     const folder = st.folders.find(f => f.id === id);
     if (!folder) return;
@@ -705,8 +879,8 @@
   }
 
   function deleteFolder(id) {
-    if (st.blocked)
-      return toast('Cần tải lại dữ liệu trước khi xóa.');
+    if (!canEdit())
+      return toast('Chưa thể chỉnh sửa dữ liệu.');
 
     const folder = st.folders.find(f => f.id === id);
     if (!folder) return;
@@ -765,7 +939,7 @@
 
   function deleteNote() {
     const n = note();
-    if (!n || st.blocked) return;
+    if (!n || !canEdit()) return;
 
     if (!confirm(`Xóa tab “${n.title}”?`)) return;
 
@@ -781,7 +955,7 @@
 
   function renameNote() {
     const n = note();
-    if (!n || st.blocked) return;
+    if (!n || !canEdit()) return;
 
     const raw = prompt('Đổi tên tab:', n.title);
     if (raw === null) return;
@@ -797,7 +971,7 @@
   }
 
   function formatNoteText(command) {
-    if (st.mode !== 'note') return;
+    if (st.mode !== 'note' || !canEdit()) return;
     $('noteEditor').focus({ preventScroll: true });
     if (!document.execCommand(command, false)) return;
     syncEditor();
@@ -805,7 +979,7 @@
   }
 
   function colorNoteText(color) {
-    if (st.mode !== 'note' || st.blocked) return;
+    if (st.mode !== 'note' || !canEdit()) return;
 
     const editor = $('noteEditor');
     const selection = window.getSelection();
@@ -829,7 +1003,7 @@
 
   function fontNote(step) {
     const n = note();
-    if (!n) return;
+    if (!n || !canEdit()) return;
 
     n.fontSize = Math.min(
       32, Math.max(12, (n.fontSize || 16) + step)
@@ -1161,6 +1335,7 @@
     $('searchWord').oninput = renderDict;
 
     $('noteEditor').addEventListener('contextmenu', e => {
+      if (!canEdit()) return;
       const selection = window.getSelection();
       const text = selection?.toString().trim();
 
@@ -1229,11 +1404,43 @@
         e.returnValue = '';
       }
     });
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        if (st.dirty && canEdit()) saveNow();
+        return;
+      }
+
+      if (document.visibilityState === 'visible') {
+        if (!st.connected) {
+          syncWithServer({ silent: false });
+        } else if (st.dirty && canEdit() && !st.saving) {
+          saveNow();
+        } else if (!st.dirty && !st.saving &&
+                   !st.blocked && !st.editDictionary) {
+          syncWithServer({ silent: true });
+        }
+      }
+    });
+
+    window.addEventListener('online', () => {
+      if (!st.connected) {
+        syncWithServer({ silent: false });
+      } else if (st.dirty && canEdit() && !st.saving) {
+        saveNow();
+      }
+    });
   }
 
   // ==========================================
   // INITIALIZATION
   // ==========================================
+
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('./sw.js').catch(() => {});
+    });
+  }
 
   bind();
   enable(false);

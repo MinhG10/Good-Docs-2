@@ -1,6 +1,6 @@
 
 /* ==================================================
-   GOOD DOCS v5.5
+   GOOD DOCS v6.0
    DARK MODE / FOLDERS / RICH TEXT / DICTIONARY
    ================================================== */
 
@@ -57,6 +57,8 @@ body {
     font-size: 14px;
     line-height: 1.6;
     -webkit-font-smoothing: antialiased;
+    -webkit-tap-highlight-color: transparent;
+    overscroll-behavior-y: contain;
 }
 
 button, input, textarea, select {
@@ -149,7 +151,7 @@ input:focus-visible,
     align-items: center;
     gap: 11px;
     min-height: 78px;
-    padding: 20px 14px 19px;
+    padding: calc(20px + env(safe-area-inset-top)) 14px 19px;
     border-bottom: 1px solid var(--border);
 }
 
@@ -473,7 +475,7 @@ input:focus-visible,
 
 .side-bottom {
     flex-shrink: 0;
-    padding: 14px 12px;
+    padding: 14px 12px calc(14px + env(safe-area-inset-bottom));
     background: var(--sidebar);
     border-top: 1px solid var(--border);
 }
@@ -513,7 +515,7 @@ input:focus-visible,
     gap: 12px;
 
     min-height: 61px;
-    padding: 12px 28px;
+    padding: calc(12px + env(safe-area-inset-top)) 28px 12px;
 
     border-bottom: 1px solid var(--border);
     background: var(--bg);
@@ -1290,7 +1292,11 @@ input:focus-visible,
 
     .brand {
         min-height: 68px;
-        padding: 14px 12px;
+        padding: calc(14px + env(safe-area-inset-top)) 12px 14px calc(12px + env(safe-area-inset-left));
+    }
+
+    .side-bottom {
+        padding-left: calc(12px + env(safe-area-inset-left));
     }
 
     #closeSidebar {
@@ -1305,7 +1311,7 @@ input:focus-visible,
 
     .topbar {
         min-height: 56px;
-        padding: 10px 14px;
+        padding: calc(10px + env(safe-area-inset-top)) calc(14px + env(safe-area-inset-right)) 10px calc(14px + env(safe-area-inset-left));
         gap: 9px;
     }
 
@@ -1315,7 +1321,7 @@ input:focus-visible,
 
     .view {
         width: 100%;
-        padding: 17px 13px 28px;
+        padding: 17px calc(13px + env(safe-area-inset-right)) calc(28px + env(safe-area-inset-bottom)) calc(13px + env(safe-area-inset-left));
     }
 
     .doc-header {
@@ -1403,8 +1409,8 @@ input:focus-visible,
     }
 
     .toast {
-        right: 12px;
-        bottom: 12px;
+        right: calc(12px + env(safe-area-inset-right));
+        bottom: calc(12px + env(safe-area-inset-bottom));
     }
 }
 

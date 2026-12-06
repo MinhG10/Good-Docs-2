@@ -1,7 +1,7 @@
 
 /*
  * =========================================================
- * GOOD DOCS v5.5 - GOOGLE SHEETS CONNECTION
+ * GOOD DOCS v6.0 - GOOGLE SHEETS CONNECTION
  * =========================================================
  *
  * Architecture:
@@ -261,7 +261,7 @@ window.GoodDocsCloud = (() => {
      7. LOAD DATA FROM GOOGLE SHEETS
      ===================================================== */
 
-  async function load() {
+  async function load(knownRevision) {
 
     // Retry once when data changes during loading.
     for (
@@ -272,11 +272,25 @@ window.GoodDocsCloud = (() => {
 
       const head = await meta();
 
+      if (
+        knownRevision !== undefined &&
+        knownRevision !== null &&
+        head.revision === knownRevision
+      ) {
+
+        return {
+
+          unchanged: true,
+          revision: head.revision
+        };
+      }
+
       // Empty database.
       if (!head.chunks) {
 
         return {
 
+          unchanged: false,
           notes: [],
           folders: [],
           dictionary: [],
@@ -367,6 +381,7 @@ window.GoodDocsCloud = (() => {
 
         return {
 
+          unchanged: false,
           notes: state.notes,
 
           folders: state.folders,
@@ -521,7 +536,7 @@ window.GoodDocsCloud = (() => {
     ) {
 
       throw new Error(
-        'Dữ liệu vượt giới hạn lưu trữ của Good Docs v5.5 (1,2 triệu ký tự Base64).'
+        'Dữ liệu vượt giới hạn lưu trữ của Good Docs v6.0 (1,2 triệu ký tự Base64).'
       );
     }
 
@@ -612,6 +627,8 @@ window.GoodDocsCloud = (() => {
   return {
 
     connect,
+
+    meta,
 
     load,
 
