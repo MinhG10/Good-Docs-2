@@ -2,7 +2,7 @@
 'use strict';
 
 (() => {
-  // GOOD DOCS v6.0
+  // GOOD DOCS v6.1
   const $ = id => document.getElementById(id);
   const cloud = window.GoodDocsCloud;
 
@@ -115,13 +115,13 @@
       (Date.now() + '-' + Math.random().toString(36).slice(2));
   }
 
-  function toast(message) {
+  function toast(message, duration = 4200) {
     $('toast').textContent = String(message);
     $('toast').classList.remove('hidden');
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
       $('toast').classList.add('hidden');
-    }, 4200);
+    }, duration);
   }
 
   function status(message) {
@@ -199,6 +199,51 @@
       'NOSCRIPT', 'PICTURE'
     ]);
 
+    const inlineTags = new Set([
+      'SPAN', 'B', 'STRONG', 'I', 'EM', 'U', 'S',
+      'SMALL', 'MARK', 'FONT', 'A', 'CODE', 'SUB', 'SUP'
+    ]);
+
+    const defaultBlockDisplayTags = new Set([
+      'P', 'DIV', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
+      'UL', 'OL', 'BLOCKQUOTE', 'PRE', 'HR'
+    ]);
+
+    const savedTextColors = new Map([
+      ['#3fb950', '#3fb950'],
+      ['rgb(63,185,80)', '#3fb950'],
+      ['#d97745', '#d97745'],
+      ['rgb(217,119,69)', '#d97745'],
+      ['#f4f5f9', '#f4f5f9'],
+      ['rgb(244,245,249)', '#f4f5f9'],
+      ['#ffffff', '#f4f5f9'],
+      ['rgb(255,255,255)', '#f4f5f9']
+    ]);
+
+    // Convert background highlights from v5.3/v5.4 to text colors.
+    const legacyBackgrounds = new Map([
+      ['#166534', '#3fb950'],
+      ['rgb(22,101,52)', '#3fb950'],
+      ['#fef3c7', '#3fb950'],
+      ['rgb(254,243,199)', '#3fb950'],
+      ['#fff3a3', '#3fb950'],
+      ['rgb(255,243,163)', '#3fb950'],
+      ['#ffeb3b', '#3fb950'],
+      ['rgb(255,235,59)', '#3fb950'],
+      ['#1e40af', '#d97745'],
+      ['rgb(30,64,175)', '#d97745'],
+      ['#7f1d1d', '#d97745'],
+      ['rgb(127,29,29)', '#d97745'],
+      ['#ffc7c7', '#d97745'],
+      ['rgb(255,199,199)', '#d97745'],
+      ['#ef4444', '#d97745'],
+      ['rgb(239,68,68)', '#d97745'],
+      ['#181b22', '#f4f5f9'],
+      ['rgb(24,27,34)', '#f4f5f9']
+    ]);
+
+    const zeroLength = /^0(?:px|pt|em|rem)?$/i;
+
     const output = document.createElement('div');
 
     function safeLength(value, min = 0, max = 100) {
@@ -265,6 +310,7 @@
       const clean = document.createElement(
         tag === 'FONT' ? 'span' : tag.toLowerCase()
       );
+      const isInline = inlineTags.has(tag);
       const style = node.style;
       const safe = [];
 
@@ -272,16 +318,16 @@
       const size = safeFontSize(style.fontSize);
       if (size) safe.push(`font-size:${size}`);
 
-      // Font weight.
+      // Font weight (skip default normal/400).
       const weight = style.fontWeight.trim();
-      if (/^(normal|bold|bolder|lighter|[1-9]00)$/i
-          .test(weight)) {
+      if (weight && !/^(normal|400)$/i.test(weight) &&
+          /^(bold|bolder|lighter|[1-9]00)$/i.test(weight)) {
         safe.push(`font-weight:${weight}`);
       }
 
-      // Font style.
+      // Font style (skip default normal).
       const fontStyle = style.fontStyle.trim();
-      if (/^(normal|italic|oblique)$/i.test(fontStyle)) {
+      if (/^(italic|oblique)$/i.test(fontStyle)) {
         safe.push(`font-style:${fontStyle}`);
       }
 
@@ -295,47 +341,14 @@
         .replace(/\s+/g, '')
         .toLowerCase();
 
-      const savedTextColors = new Map([
-        ['#3fb950', '#3fb950'],
-        ['rgb(63,185,80)', '#3fb950'],
-        ['#d97745', '#d97745'],
-        ['rgb(217,119,69)', '#d97745'],
-        ['#f4f5f9', '#f4f5f9'],
-        ['rgb(244,245,249)', '#f4f5f9'],
-        ['#ffffff', '#f4f5f9'],
-        ['rgb(255,255,255)', '#f4f5f9']
-      ]);
-
-      // Convert background highlights from v5.3/v5.4 to text colors.
-      const legacyBackgrounds = new Map([
-        ['#166534', '#3fb950'],
-        ['rgb(22,101,52)', '#3fb950'],
-        ['#fef3c7', '#3fb950'],
-        ['rgb(254,243,199)', '#3fb950'],
-        ['#fff3a3', '#3fb950'],
-        ['rgb(255,243,163)', '#3fb950'],
-        ['#ffeb3b', '#3fb950'],
-        ['rgb(255,235,59)', '#3fb950'],
-        ['#1e40af', '#d97745'],
-        ['rgb(30,64,175)', '#d97745'],
-        ['#7f1d1d', '#d97745'],
-        ['rgb(127,29,29)', '#d97745'],
-        ['#ffc7c7', '#d97745'],
-        ['rgb(255,199,199)', '#d97745'],
-        ['#ef4444', '#d97745'],
-        ['rgb(239,68,68)', '#d97745'],
-        ['#181b22', '#f4f5f9'],
-        ['rgb(24,27,34)', '#f4f5f9']
-      ]);
-
       const migratedColor = legacyBackgrounds.get(backgroundColor);
       const allowedColor = migratedColor || savedTextColors.get(textColor);
 
       if (allowedColor) safe.push(`color:${allowedColor}`);
 
-      // Text decoration.
+      // Text decoration (skip default none).
       const decoration = style.textDecorationLine.trim();
-      if (/^(none|(?:underline|line-through|overline)(?:\s+(?:underline|line-through|overline))*)$/i
+      if (/^(?:underline|line-through|overline)(?:\s+(?:underline|line-through|overline))*$/i
           .test(decoration)) {
         safe.push(`text-decoration-line:${decoration}`);
       }
@@ -372,9 +385,18 @@
 
       for (const [jsProp, cssProp] of spacing) {
         const value = safeLength(style[jsProp], 0, 100);
-        if (value !== null) {
-          safe.push(`${cssProp}:${value}`);
+        if (value === null) continue;
+
+        if (zeroLength.test(value)) {
+          const keepZero = !isInline && (
+            cssProp === 'margin-top' ||
+            cssProp === 'margin-bottom' ||
+            ((tag === 'UL' || tag === 'OL') && cssProp === 'padding-left')
+          );
+          if (!keepZero) continue;
         }
+
+        safe.push(`${cssProp}:${value}`);
       }
 
       // Preserve horizontal dividers.
@@ -402,34 +424,35 @@
         safe.push(`text-align:${align}`);
       }
 
-      // Text indentation.
+      // Text indentation (skip default zero).
       const indent = safeLength(style.textIndent, 0, 80);
-      if (indent !== null) {
+      if (indent !== null && !zeroLength.test(indent)) {
         safe.push(`text-indent:${indent}`);
       }
 
-      // Letter spacing.
+      // Letter spacing (skip default zero).
       const letterSpacing = safeLength(
         style.letterSpacing, 0, 12
       );
 
-      if (letterSpacing !== null) {
+      if (letterSpacing !== null && !zeroLength.test(letterSpacing)) {
         safe.push(`letter-spacing:${letterSpacing}`);
       }
 
-      // Preserve only basic display values.
-      const display = style.display.trim();
+      // Preserve only non-default display values.
+      const display = style.display.trim().toLowerCase();
 
-      if (/^(block|inline|inline-block|list-item)$/i
-          .test(display)) {
+      if (/^(block|inline|inline-block|list-item)$/.test(display) &&
+          !(isInline && display === 'inline') &&
+          !(defaultBlockDisplayTags.has(tag) && display === 'block') &&
+          !(tag === 'LI' && display === 'list-item')) {
         safe.push(`display:${display}`);
       }
 
-      // Preserve white space where explicitly specified.
-      const whiteSpace = style.whiteSpace.trim();
+      // Preserve white space when non-default.
+      const whiteSpace = style.whiteSpace.trim().toLowerCase();
 
-      if (/^(normal|pre|pre-wrap|pre-line|break-spaces)$/i
-          .test(whiteSpace)) {
+      if (/^(pre|pre-wrap|pre-line|break-spaces)$/.test(whiteSpace)) {
         safe.push(`white-space:${whiteSpace}`);
       }
 
@@ -473,6 +496,14 @@
             clean.setAttribute(attr, String(value));
           }
         }
+      }
+
+      // Unwrap redundant <span> elements that have no remaining attributes.
+      if (clean.tagName === 'SPAN' && !clean.attributes.length) {
+        for (const child of [...node.childNodes]) {
+          copyNode(child, parent);
+        }
+        return;
       }
 
       for (const child of [...node.childNodes]) {
@@ -672,6 +703,19 @@
     timer = setTimeout(saveNow, 1400);
   }
 
+  function compactAllNotes(notes) {
+    let shrank = false;
+    for (const item of notes) {
+      if (!item || typeof item.html !== 'string' || !item.html) continue;
+      const compacted = sanitize(item.html);
+      if (compacted.length < item.html.length) {
+        item.html = compacted;
+        shrank = true;
+      }
+    }
+    return shrank;
+  }
+
   async function saveNow() {
     clearTimeout(timer);
 
@@ -695,7 +739,24 @@
     status('Đang lưu lên Google Sheets...');
 
     try {
-      const revision = await cloud.save(snapshot, st.revision);
+      let revision;
+      try {
+        revision = await cloud.save(snapshot, st.revision);
+      } catch (err) {
+        if (!err?.payloadTooLarge || !compactAllNotes(snapshot.notes)) {
+          throw err;
+        }
+        // Persist cleaned HTML back into active notes if compaction helped.
+        for (let i = 0; i < st.notes.length; i++) {
+          if (st.notes[i] && snapshot.notes[i] &&
+              st.notes[i].id === snapshot.notes[i].id &&
+              st.notes[i].html !== snapshot.notes[i].html) {
+            st.notes[i].html = snapshot.notes[i].html;
+          }
+        }
+        revision = await cloud.save(snapshot, st.revision);
+      }
+
       st.revision = revision;
 
       localCache.write({
@@ -718,9 +779,14 @@
 
       status(e.conflict
         ? 'Xung đột dữ liệu — cần tải lại'
-        : 'Lưu thất bại — kiểm tra kết nối');
+        : e.payloadTooLarge
+          ? 'Vượt giới hạn 1,2 triệu Base64 — cần rút gọn dữ liệu'
+          : 'Lưu thất bại — kiểm tra kết nối');
 
-      toast(e.message || 'Không thể lưu dữ liệu');
+      toast(
+        e.message || 'Không thể lưu dữ liệu',
+        e.payloadTooLarge ? 9500 : 4200
+      );
     } finally {
       st.saving = false;
     }

@@ -1,7 +1,7 @@
 
 /*
  * =========================================================
- * GOOD DOCS v6.0 - GOOGLE SHEETS CONNECTION
+ * GOOD DOCS v6.1 - GOOGLE SHEETS CONNECTION
  * =========================================================
  *
  * Architecture:
@@ -535,9 +535,33 @@ window.GoodDocsCloud = (() => {
       payload.length > MAX_PAYLOAD_LENGTH
     ) {
 
-      throw new Error(
-        'Dữ liệu vượt giới hạn lưu trữ của Good Docs v6.0 (1,2 triệu ký tự Base64).'
+      const kb = text => Math.round(
+        new TextEncoder().encode(text).length / 1024
       );
+
+      const notesKb = kb(JSON.stringify(state.notes));
+      const dictKb = kb(JSON.stringify(state.dictionary));
+
+      let largest = null;
+      for (const n of state.notes) {
+        const len = String(n?.html || '').length;
+        if (!largest || len > largest.len) {
+          largest = {
+            title: String(n?.title || 'Untitled').slice(0, 32),
+            len
+          };
+        }
+      }
+
+      const detail = largest
+        ? ` Notes: ~${notesKb} KB (${state.notes.length} tab, lớn nhất "${largest.title}": ${largest.len.toLocaleString('vi-VN')} ký tự HTML), Dictionary: ~${dictKb} KB (${state.dictionary.length} từ).`
+        : '';
+
+      const error = new Error(
+        `Dữ liệu vượt giới hạn lưu trữ của Good Docs v6.1 (${payload.length.toLocaleString('vi-VN')} / 1.200.000 ký tự Base64).${detail}`
+      );
+      error.payloadTooLarge = true;
+      throw error;
     }
 
     const requestId =
