@@ -643,12 +643,17 @@ input:focus-visible,
 
 #noteEditToggle {
     white-space: nowrap;
+    font-weight: 600;
 }
 
 #noteEditToggle.active {
     background: var(--surface-active);
     border-color: #5261a0;
     color: #fff;
+}
+
+#noteEditToggle.active:not(:disabled):hover {
+    background: #3a476a;
 }
 
 /* TOOLBAR */

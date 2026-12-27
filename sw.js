@@ -1,15 +1,15 @@
 'use strict';
 
 // Bump CACHE_NAME whenever static shell files or query versions change.
-const CACHE_NAME = 'good-docs-shell-v7.1.0';
+const CACHE_NAME = 'good-docs-shell-v7.1.1';
 
 const SHELL_ASSETS = [
   './',
   './index.html',
-  './style.css?v=7.1.0',
+  './style.css?v=7.1.1',
   './config.js',
-  './sheets.js?v=7.1.0',
-  './app.js?v=7.1.0',
+  './sheets.js?v=7.1.1',
+  './app.js?v=7.1.1',
   './manifest.webmanifest',
   './icons/apple-touch-icon.png',
   './icons/icon-192.png',

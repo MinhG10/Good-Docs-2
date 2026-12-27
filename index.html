@@ -25,16 +25,16 @@
     <link rel="apple-touch-icon" sizes="180x180" href="icons/apple-touch-icon.png">
 
     <!-- CSS -->
-    <link rel="stylesheet" href="style.css?v=7.1.0">
+    <link rel="stylesheet" href="style.css?v=7.1.1">
 
     <!-- Configuration -->
     <script src="config.js" defer></script>
 
     <!-- Google Sheets API -->
-    <script src="sheets.js?v=7.1.0" defer></script>
+    <script src="sheets.js?v=7.1.1" defer></script>
 
     <!-- Main Application -->
-    <script src="app.js?v=7.1.0" defer></script>
+    <script src="app.js?v=7.1.1" defer></script>
 </head>
 
 <body>
@@ -247,15 +247,6 @@
 
                 <div class="note-actions">
                     <button
-                        id="noteEditToggle"
-                        class="secondary"
-                        type="button"
-                        aria-pressed="false"
-                        title="Bật hoặc tắt chế độ chỉnh sửa nội dung tab">
-                        Edit OFF
-                    </button>
-
-                    <button
                         id="renameNote"
                         class="secondary"
                         title="Đổi tên tab">
@@ -347,6 +338,15 @@
                     title="Đưa màu chữ của phần văn bản đang chọn về mặc định"
                     aria-label="Đưa màu chữ về mặc định">
                     Mặc định
+                </button>
+
+                <button
+                    id="noteEditToggle"
+                    class="note-edit-toggle"
+                    type="button"
+                    aria-pressed="false"
+                    title="Bật hoặc tắt chế độ chỉnh sửa nội dung tab">
+                    Edit OFF
                 </button>
 
                 <!-- Toolbar Hint -->
