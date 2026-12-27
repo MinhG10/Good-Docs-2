@@ -1,26 +1,35 @@
-
 'use strict';
 
 (() => {
-  // GOOD DOCS v6.1
+  // GOOD DOCS v7.1
   const $ = id => document.getElementById(id);
   const cloud = window.GoodDocsCloud;
+  const LAST_NOTE_KEY = 'gd_last_note_id';
 
   const st = {
     notes: [],
     folders: [],
     dictionary: [],
-    revision: 0,
+    globalRevision: 0,
+    indexRevision: 0,
+    structureRevision: 0,
+    dictRevision: 0,
     current: null,
     mode: 'empty',
     connected: false,
     hasCache: false,
-    dirty: false,
+    dirtyNotes: new Set(),
+    dirtyIndex: false,
+    dirtyDict: false,
     blocked: false,
     saving: false,
+    loadingNoteId: null,
+    editNote: false,
     editDictionary: false,
     dictDraft: [],
     dictFont: 16,
+    indexSeq: 0,
+    dictSeq: 0,
     seq: 0
   };
 
@@ -29,82 +38,10 @@
   let selectedWord = '';
   let selectedDictCell = null;
   let syncing = false;
+  let prefetchRunning = false;
   let persistRequested = false;
   const collapsedFolders = new Set();
-
-  // ==========================================
-  // LOCAL INDEXEDDB CACHE
-  // ==========================================
-
-  const localCache = (() => {
-    const DB_NAME = 'good-docs-cache';
-    const STORE_NAME = 'snapshots';
-    const KEY = 'latest';
-
-    function openDB() {
-      return new Promise((resolve, reject) => {
-        if (!('indexedDB' in window)) {
-          return reject(new Error('IndexedDB unavailable'));
-        }
-        const req = indexedDB.open(DB_NAME, 1);
-        req.onupgradeneeded = () => {
-          const db = req.result;
-          if (!db.objectStoreNames.contains(STORE_NAME)) {
-            db.createObjectStore(STORE_NAME);
-          }
-        };
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error);
-      });
-    }
-
-    async function read() {
-      try {
-        const db = await openDB();
-        return await new Promise((resolve, reject) => {
-          const tx = db.transaction(STORE_NAME, 'readonly');
-          const req = tx.objectStore(STORE_NAME).get(KEY);
-          req.onsuccess = () => resolve(req.result || null);
-          req.onerror = () => reject(req.error);
-          tx.oncomplete = () => db.close();
-        });
-      } catch {
-        return null;
-      }
-    }
-
-    async function write(snapshot) {
-      try {
-        if (!persistRequested && navigator.storage?.persist) {
-          persistRequested = true;
-          navigator.storage.persist().catch(() => {});
-        }
-        const db = await openDB();
-        await new Promise((resolve, reject) => {
-          const tx = db.transaction(STORE_NAME, 'readwrite');
-          tx.objectStore(STORE_NAME).put({
-            notes: snapshot.notes,
-            folders: snapshot.folders,
-            dictionary: snapshot.dictionary,
-            revision: snapshot.revision,
-            updatedAt: Date.now()
-          }, KEY);
-          tx.oncomplete = () => {
-            db.close();
-            resolve();
-          };
-          tx.onerror = () => {
-            db.close();
-            reject(tx.error);
-          };
-        });
-      } catch {
-        // Ignore storage quota or private-mode restrictions.
-      }
-    }
-
-    return { read, write };
-  })();
+  const pendingDeletedNoteIds = new Set();
 
   // ==========================================
   // COMMON HELPERS
@@ -113,6 +50,18 @@
   function uid() {
     return crypto.randomUUID?.() ||
       (Date.now() + '-' + Math.random().toString(36).slice(2));
+  }
+
+  function hasDirty() {
+    return st.dirtyNotes.size > 0 || st.dirtyIndex || st.dirtyDict;
+  }
+
+  function canEdit() {
+    return st.connected && !st.blocked;
+  }
+
+  function canEditNote() {
+    return canEdit() && st.editNote;
   }
 
   function toast(message, duration = 4200) {
@@ -128,14 +77,17 @@
     $('syncLabel').textContent = message;
   }
 
-  function canEdit() {
-    return st.connected && !st.blocked;
-  }
-
   function enable(ready) {
+    for (const id of ['newNote', 'newFolder', 'editToggle']) {
+      $(id).disabled = !ready;
+    }
+
+    $('noteEditToggle').disabled = !ready;
+    const noteEditable = ready && st.editNote;
+    const active = note();
+    const editorReady = noteEditable && (!active || active.loaded);
+
     for (const id of [
-      'newNote',
-      'newFolder',
       'renameNote',
       'deleteNote',
       'noteBold',
@@ -145,14 +97,21 @@
       'noteDecrease',
       'noteTextGreen',
       'noteTextOrange',
-      'noteTextReset',
-      'editToggle'
+      'noteTextReset'
     ]) {
-      $(id).disabled = !ready;
+      $(id).disabled = !noteEditable;
     }
-    $('noteTitle').disabled = !ready;
-    $('noteEditor').contentEditable = ready ? 'true' : 'false';
+
+    $('noteTitle').disabled = !noteEditable;
+    $('noteEditor').contentEditable = editorReady ? 'true' : 'false';
+
+    const editBtn = $('noteEditToggle');
+    editBtn.textContent = st.editNote ? 'Edit ON' : 'Edit OFF';
+    editBtn.classList.toggle('active', st.editNote);
+    editBtn.setAttribute('aria-pressed', st.editNote ? 'true' : 'false');
+
     $('dictionaryNav').disabled = !(ready || st.hasCache);
+    $('exportBackup').disabled = !(ready || st.hasCache);
     list();
   }
 
@@ -163,6 +122,225 @@
   function note() {
     return st.notes.find(n => n.id === st.current);
   }
+
+  // ==========================================
+  // LOCAL INDEXEDDB CACHE (v2: META + PER-NOTE)
+  // ==========================================
+
+  const localCache = (() => {
+    const DB_NAME = 'good-docs-v7';
+    const DB_VERSION = 1;
+    const META_STORE = 'meta';
+    const NOTES_STORE = 'notes';
+    const META_KEY = 'workspace';
+
+    function openDB() {
+      return new Promise((resolve, reject) => {
+        if (!('indexedDB' in window)) {
+          return reject(new Error('IndexedDB unavailable'));
+        }
+        const req = indexedDB.open(DB_NAME, DB_VERSION);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(META_STORE)) {
+            db.createObjectStore(META_STORE);
+          }
+          if (!db.objectStoreNames.contains(NOTES_STORE)) {
+            db.createObjectStore(NOTES_STORE, { keyPath: 'id' });
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    function requestPersistentStorage() {
+      if (!persistRequested && navigator.storage?.persist) {
+        persistRequested = true;
+        navigator.storage.persist().catch(() => {});
+      }
+    }
+
+    async function readWorkspace() {
+      try {
+        const db = await openDB();
+        return await new Promise((resolve, reject) => {
+          const tx = db.transaction(META_STORE, 'readonly');
+          const req = tx.objectStore(META_STORE).get(META_KEY);
+          req.onsuccess = () => resolve(req.result || null);
+          req.onerror = () => reject(req.error);
+          tx.oncomplete = () => db.close();
+        });
+      } catch {
+        return null;
+      }
+    }
+
+    async function writeWorkspace(ws) {
+      try {
+        requestPersistentStorage();
+        const db = await openDB();
+        const cleanIndex = (ws.notes || []).map(n => ({
+          id: n.id,
+          folderId: n.folderId || null,
+          title: n.title || '',
+          fontSize: n.fontSize || 16,
+          noteRevision: Number(n.noteRevision) || 1,
+          updatedAt: n.updatedAt || 0,
+          size: Number(n.size) || 0
+        }));
+
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(META_STORE, 'readwrite');
+          tx.objectStore(META_STORE).put({
+            schemaVersion: 2,
+            globalRevision: ws.globalRevision || 0,
+            indexRevision: ws.indexRevision || 0,
+            structureRevision: ws.structureRevision || 0,
+            dictRevision: ws.dictRevision || 0,
+            folders: ws.folders || [],
+            notesIndex: cleanIndex,
+            dictionary: ws.dictionary || [],
+            updatedAt: Date.now()
+          }, META_KEY);
+          tx.oncomplete = () => {
+            db.close();
+            resolve();
+          };
+          tx.onerror = () => {
+            db.close();
+            reject(tx.error);
+          };
+        });
+      } catch {
+        // Ignore quota or private-mode errors.
+      }
+    }
+
+    async function readNote(id) {
+      try {
+        const db = await openDB();
+        return await new Promise((resolve, reject) => {
+          const tx = db.transaction(NOTES_STORE, 'readonly');
+          const req = tx.objectStore(NOTES_STORE).get(id);
+          req.onsuccess = () => resolve(req.result || null);
+          req.onerror = () => reject(req.error);
+          tx.oncomplete = () => db.close();
+        });
+      } catch {
+        return null;
+      }
+    }
+
+    async function readAllNotes() {
+      try {
+        const db = await openDB();
+        return await new Promise((resolve, reject) => {
+          const tx = db.transaction(NOTES_STORE, 'readonly');
+          const req = tx.objectStore(NOTES_STORE).getAll();
+          req.onsuccess = () => resolve(req.result || []);
+          req.onerror = () => reject(req.error);
+          tx.oncomplete = () => db.close();
+        });
+      } catch {
+        return [];
+      }
+    }
+
+    async function readNoteRevisions() {
+      const map = new Map();
+      try {
+        const db = await openDB();
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(NOTES_STORE, 'readonly');
+          const req = tx.objectStore(NOTES_STORE).openCursor();
+          req.onsuccess = e => {
+            const cursor = e.target.result;
+            if (!cursor) return;
+            const val = cursor.value;
+            if (val && val.id) {
+              map.set(val.id, Number(val.noteRevision) || 0);
+            }
+            cursor.continue();
+          };
+          tx.oncomplete = () => {
+            db.close();
+            resolve();
+          };
+          tx.onerror = () => {
+            db.close();
+            reject(tx.error);
+          };
+        });
+      } catch {
+        // Ignore.
+      }
+      return map;
+    }
+
+    async function writeNotes(items) {
+      if (!items || !items.length) return;
+      try {
+        requestPersistentStorage();
+        const db = await openDB();
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(NOTES_STORE, 'readwrite');
+          const store = tx.objectStore(NOTES_STORE);
+          for (const n of items) {
+            store.put({
+              id: n.id,
+              noteRevision: Number(n.noteRevision) || 1,
+              html: String(n.html || '')
+            });
+          }
+          tx.oncomplete = () => {
+            db.close();
+            resolve();
+          };
+          tx.onerror = () => {
+            db.close();
+            reject(tx.error);
+          };
+        });
+      } catch {
+        // Ignore.
+      }
+    }
+
+    async function deleteNotes(ids) {
+      if (!ids || !ids.length) return;
+      try {
+        const db = await openDB();
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(NOTES_STORE, 'readwrite');
+          const store = tx.objectStore(NOTES_STORE);
+          for (const id of ids) {
+            store.delete(id);
+          }
+          tx.oncomplete = () => {
+            db.close();
+            resolve();
+          };
+          tx.onerror = () => {
+            db.close();
+            reject(tx.error);
+          };
+        });
+      } catch {
+        // Ignore.
+      }
+    }
+
+    return {
+      readWorkspace,
+      writeWorkspace,
+      readNote,
+      readAllNotes,
+      readNoteRevisions,
+      writeNotes,
+      deleteNotes
+    };
+  })();
 
   // ==========================================
   // HTML SANITIZER
@@ -243,30 +421,23 @@
     ]);
 
     const zeroLength = /^0(?:px|pt|em|rem)?$/i;
-
     const output = document.createElement('div');
 
     function safeLength(value, min = 0, max = 100) {
       const raw = String(value || '').trim().toLowerCase();
-
       if (raw === '0') return '0';
 
-      const match = raw.match(
-        /^(\d+(?:\.\d+)?)(px|pt|em|rem)$/
-      );
-
+      const match = raw.match(/^(\d+(?:\.\d+)?)(px|pt|em|rem)$/);
       if (!match) return null;
 
       const number = Number(match[1]);
       const unit = match[2];
-      const factor = {
-        px: 1, pt: 4 / 3, em: 16, rem: 16
-      }[unit];
-
+      const factor = { px: 1, pt: 4 / 3, em: 16, rem: 16 }[unit];
       const pixels = number * factor;
 
-      if (!Number.isFinite(pixels) ||
-          pixels < min || pixels > max) return null;
+      if (!Number.isFinite(pixels) || pixels < min || pixels > max) {
+        return null;
+      }
 
       return number + unit;
     }
@@ -275,9 +446,7 @@
       const size = safeLength(value, 6, 96);
       if (size) return size;
 
-      const match = String(value || '').trim()
-        .match(/^(\d+(?:\.\d+)?)%$/);
-
+      const match = String(value || '').trim().match(/^(\d+(?:\.\d+)?)%$/);
       if (match) {
         const n = Number(match[1]);
         if (n >= 50 && n <= 300) return n + '%';
@@ -288,16 +457,13 @@
 
     function copyNode(node, parent) {
       if (node.nodeType === Node.TEXT_NODE) {
-        parent.appendChild(
-          document.createTextNode(node.nodeValue)
-        );
+        parent.appendChild(document.createTextNode(node.nodeValue));
         return;
       }
 
       if (node.nodeType !== Node.ELEMENT_NODE) return;
 
       const tag = node.tagName.toUpperCase();
-
       if (blockedTags.has(tag)) return;
 
       if (!allowedTags.has(tag)) {
@@ -314,24 +480,20 @@
       const style = node.style;
       const safe = [];
 
-      // Font size.
       const size = safeFontSize(style.fontSize);
       if (size) safe.push(`font-size:${size}`);
 
-      // Font weight (skip default normal/400).
       const weight = style.fontWeight.trim();
       if (weight && !/^(normal|400)$/i.test(weight) &&
           /^(bold|bolder|lighter|[1-9]00)$/i.test(weight)) {
         safe.push(`font-weight:${weight}`);
       }
 
-      // Font style (skip default normal).
       const fontStyle = style.fontStyle.trim();
       if (/^(italic|oblique)$/i.test(fontStyle)) {
         safe.push(`font-style:${fontStyle}`);
       }
 
-      // Allow only the two text colors provided by Good Docs.
       const backgroundColor = style.backgroundColor
         .replace(/\s+/g, '')
         .toLowerCase();
@@ -343,35 +505,26 @@
 
       const migratedColor = legacyBackgrounds.get(backgroundColor);
       const allowedColor = migratedColor || savedTextColors.get(textColor);
-
       if (allowedColor) safe.push(`color:${allowedColor}`);
 
-      // Text decoration (skip default none).
       const decoration = style.textDecorationLine.trim();
       if (/^(?:underline|line-through|overline)(?:\s+(?:underline|line-through|overline))*$/i
           .test(decoration)) {
         safe.push(`text-decoration-line:${decoration}`);
       }
 
-      // Line height.
       const lineHeight = style.lineHeight.trim();
-
       if (/^\d+(?:\.\d+)?$/.test(lineHeight)) {
         const n = Number(lineHeight);
-        if (n >= 1 && n <= 3) {
-          safe.push(`line-height:${n}`);
-        }
+        if (n >= 1 && n <= 3) safe.push(`line-height:${n}`);
       } else if (/^\d+(?:\.\d+)?%$/.test(lineHeight)) {
         const n = parseFloat(lineHeight);
-        if (n >= 100 && n <= 300) {
-          safe.push(`line-height:${n}%`);
-        }
+        if (n >= 100 && n <= 300) safe.push(`line-height:${n}%`);
       } else {
         const line = safeLength(lineHeight, 8, 150);
         if (line) safe.push(`line-height:${line}`);
       }
 
-      // Margins and padding, including zero.
       const spacing = [
         ['marginTop', 'margin-top'],
         ['marginRight', 'margin-right'],
@@ -399,7 +552,6 @@
         safe.push(`${cssProp}:${value}`);
       }
 
-      // Preserve horizontal dividers.
       const borderStyles = [
         ['borderTopWidth', 'borderTopStyle', 'border-top'],
         ['borderBottomWidth', 'borderBottomStyle', 'border-bottom']
@@ -410,38 +562,26 @@
         const type = style[typeProp].trim();
 
         if (width && ['solid', 'dashed', 'dotted'].includes(type)) {
-          safe.push(
-            `${cssProp}:${width} ${type} #3b414a`
-          );
+          safe.push(`${cssProp}:${width} ${type} #3b414a`);
         }
       }
 
-      // Text alignment.
-      const align = style.textAlign.trim();
-
-      if (/^(left|right|center|justify|start|end)$/i
-          .test(align)) {
+      const align = style.textAlign.trim().toLowerCase();
+      if (/^(right|center|justify|end)$/.test(align)) {
         safe.push(`text-align:${align}`);
       }
 
-      // Text indentation (skip default zero).
       const indent = safeLength(style.textIndent, 0, 80);
       if (indent !== null && !zeroLength.test(indent)) {
         safe.push(`text-indent:${indent}`);
       }
 
-      // Letter spacing (skip default zero).
-      const letterSpacing = safeLength(
-        style.letterSpacing, 0, 12
-      );
-
+      const letterSpacing = safeLength(style.letterSpacing, 0, 12);
       if (letterSpacing !== null && !zeroLength.test(letterSpacing)) {
         safe.push(`letter-spacing:${letterSpacing}`);
       }
 
-      // Preserve only non-default display values.
       const display = style.display.trim().toLowerCase();
-
       if (/^(block|inline|inline-block|list-item)$/.test(display) &&
           !(isInline && display === 'inline') &&
           !(defaultBlockDisplayTags.has(tag) && display === 'block') &&
@@ -449,9 +589,7 @@
         safe.push(`display:${display}`);
       }
 
-      // Preserve white space when non-default.
       const whiteSpace = style.whiteSpace.trim().toLowerCase();
-
       if (/^(pre|pre-wrap|pre-line|break-spaces)$/.test(whiteSpace)) {
         safe.push(`white-space:${whiteSpace}`);
       }
@@ -460,16 +598,12 @@
         clean.setAttribute('style', safe.join(';'));
       }
 
-      // Keep safe hyperlinks.
       if (tag === 'A') {
         const href = node.getAttribute('href');
-
         if (href) {
           try {
             const url = new URL(href, window.location.href);
-
-            if (['https:', 'http:', 'mailto:']
-                .includes(url.protocol)) {
+            if (['https:', 'http:', 'mailto:'].includes(url.protocol)) {
               clean.href = url.href;
               clean.target = '_blank';
               clean.rel = 'noopener noreferrer';
@@ -478,27 +612,22 @@
         }
       }
 
-      // Preserve numbering for ordered lists.
       if (tag === 'OL') {
         const start = Number(node.getAttribute('start'));
-        if (Number.isInteger(start) && start > 0 &&
-            start <= 10000) {
+        if (Number.isInteger(start) && start > 0 && start <= 10000) {
           clean.setAttribute('start', String(start));
         }
       }
 
-      // Preserve simple table spans.
       if (tag === 'TD' || tag === 'TH') {
         for (const attr of ['colspan', 'rowspan']) {
           const value = Number(node.getAttribute(attr));
-          if (Number.isInteger(value) &&
-              value >= 1 && value <= 20) {
+          if (Number.isInteger(value) && value >= 1 && value <= 20) {
             clean.setAttribute(attr, String(value));
           }
         }
       }
 
-      // Unwrap redundant <span> elements that have no remaining attributes.
       if (clean.tagName === 'SPAN' && !clean.attributes.length) {
         for (const child of [...node.childNodes]) {
           copyNode(child, parent);
@@ -521,8 +650,10 @@
   }
 
   function syncEditor() {
-    if (st.mode === 'note' && note()) {
-      note().html = sanitize($('noteEditor').innerHTML);
+    const active = note();
+    if (st.mode === 'note' && active && active.loaded) {
+      active.html = sanitize($('noteEditor').innerHTML);
+      active.size = active.html.length;
     }
   }
 
@@ -539,8 +670,7 @@
       btn.type = 'button';
 
       btn.className = 'note-row' +
-        (st.mode === 'note' && st.current === n.id
-          ? ' active' : '');
+        (st.mode === 'note' && st.current === n.id ? ' active' : '');
 
       btn.textContent = '▤  ' + (n.title || 'Untitled');
       btn.onclick = () => openNote(n.id);
@@ -641,28 +771,109 @@
     closeSidebar();
   }
 
-  function openNote(id) {
+  function rememberLastNote(id) {
+    try {
+      if (id) localStorage.setItem(LAST_NOTE_KEY, id);
+    } catch {
+      // Ignore storage failures.
+    }
+  }
+
+  function getLastNoteId() {
+    try {
+      return localStorage.getItem(LAST_NOTE_KEY);
+    } catch {
+      return null;
+    }
+  }
+
+  async function ensureNoteLoaded(id) {
+    const n = st.notes.find(x => x.id === id);
+    if (!n) return false;
+
+    if (n.loaded) return true;
+
+    const cached = await localCache.readNote(id);
+    if (cached && Number(cached.noteRevision) >= (Number(n.noteRevision) || 1)) {
+      n.html = String(cached.html || '');
+      n.loaded = true;
+      return true;
+    }
+
+    if (!st.connected) {
+      return false;
+    }
+
+    st.loadingNoteId = id;
+    $('noteEditor').contentEditable = 'false';
+    $('noteEditor').textContent = 'Đang tải nội dung tab...';
+
+    try {
+      const loaded = await cloud.loadNote(id);
+      n.html = String(loaded.html || '');
+      n.noteRevision = loaded.noteRevision;
+      n.size = n.html.length;
+      n.loaded = true;
+      await localCache.writeNotes([n]);
+      return true;
+    } catch (e) {
+      toast(e.message || 'Không tải được nội dung tab.');
+      return false;
+    } finally {
+      if (st.loadingNoteId === id) {
+        st.loadingNoteId = null;
+      }
+    }
+  }
+
+  async function openNote(id) {
     if (st.editDictionary &&
         !confirm('Dictionary đang ở Edit ON. Bỏ thay đổi chưa Save?')) {
       return;
     }
 
-    syncEditor();
+    const prevId = st.current;
+    if (st.mode === 'note' && prevId && prevId !== id) {
+      syncEditor();
+      if (st.dirtyNotes.has(prevId) && canEdit()) {
+        saveNow();
+      }
+    }
+
     st.editDictionary = false;
 
     const n = st.notes.find(x => x.id === id);
     if (!n) return;
 
     st.current = id;
+    rememberLastNote(id);
+
     $('pageTitle').textContent = n.title;
     $('noteTitle').value = n.title;
-    $('noteEditor').innerHTML = sanitize(n.html);
 
     const fontSize = n.fontSize || 16;
     $('noteEditor').style.fontSize = fontSize + 'px';
     $('noteFontSize').textContent = fontSize + 'px';
 
+    if (n.loaded) {
+      $('noteEditor').innerHTML = sanitize(n.html);
+      $('noteEditor').contentEditable = canEditNote() ? 'true' : 'false';
+      show('note');
+      return;
+    }
+
     show('note');
+    const ok = await ensureNoteLoaded(id);
+    if (st.current !== id || st.mode !== 'note') return;
+
+    if (ok) {
+      $('noteEditor').innerHTML = sanitize(n.html);
+      $('noteEditor').contentEditable = canEditNote() ? 'true' : 'false';
+    } else {
+      $('noteEditor').textContent =
+        'Tab này chưa có trong bộ nhớ đệm. Hãy kết nối mạng để tải lần đầu.';
+      $('noteEditor').contentEditable = 'false';
+    }
   }
 
   function openDict() {
@@ -671,7 +882,13 @@
       return;
     }
 
-    syncEditor();
+    if (st.mode === 'note') {
+      syncEditor();
+      if (st.current && st.dirtyNotes.has(st.current) && canEdit()) {
+        saveNow();
+      }
+    }
+
     st.editDictionary = false;
     st.dictDraft = structuredClone(st.dictionary);
 
@@ -685,91 +902,171 @@
   }
 
   // ==========================================
-  // AUTO SAVE AND LOAD
+  // AUTO SAVE AND LOAD (PER-NOTE + DELTA SYNC)
   // ==========================================
 
-  function mark() {
+  function scheduleSave(delayMs = 1400) {
     if (!canEdit()) return;
-    st.seq++;
-    st.dirty = true;
-
     if (st.blocked) {
       status('Xung đột — cần tải lại trang');
       return;
     }
-
     status('Có thay đổi chưa lưu');
     clearTimeout(timer);
-    timer = setTimeout(saveNow, 1400);
+    timer = setTimeout(saveNow, delayMs);
   }
 
-  function compactAllNotes(notes) {
-    let shrank = false;
-    for (const item of notes) {
-      if (!item || typeof item.html !== 'string' || !item.html) continue;
-      const compacted = sanitize(item.html);
-      if (compacted.length < item.html.length) {
-        item.html = compacted;
-        shrank = true;
-      }
-    }
-    return shrank;
+  function markNote(targetId = st.current) {
+    if (!canEdit() || !targetId) return;
+    const n = st.notes.find(x => x.id === targetId);
+    if (!n || !n.loaded) return;
+    st.seq++;
+    n._seq = st.seq;
+    st.dirtyNotes.add(targetId);
+    scheduleSave(1400);
+  }
+
+  function markIndex({ immediate = false } = {}) {
+    if (!canEdit()) return;
+    st.seq++;
+    st.indexSeq++;
+    st.dirtyIndex = true;
+    scheduleSave(immediate ? 200 : 1000);
+  }
+
+  function markDict() {
+    if (!canEdit()) return;
+    st.seq++;
+    st.dictSeq++;
+    st.dirtyDict = true;
+    scheduleSave(0);
   }
 
   async function saveNow() {
     clearTimeout(timer);
-
-    if (!canEdit() || !st.dirty) return;
+    if (!canEdit() || !hasDirty()) return;
 
     if (st.saving) {
-      timer = setTimeout(saveNow, 1000);
+      timer = setTimeout(saveNow, 700);
       return;
     }
 
-    syncEditor();
+    if (st.mode === 'note' && st.current) {
+      syncEditor();
+    }
 
-    const snapshot = {
-      notes: structuredClone(st.notes),
-      folders: structuredClone(st.folders),
-      dictionary: structuredClone(st.dictionary)
-    };
-
-    const savedSeq = st.seq;
     st.saving = true;
-    status('Đang lưu lên Google Sheets...');
+    let needRemoteRefresh = false;
 
     try {
-      let revision;
-      try {
-        revision = await cloud.save(snapshot, st.revision);
-      } catch (err) {
-        if (!err?.payloadTooLarge || !compactAllNotes(snapshot.notes)) {
-          throw err;
-        }
-        // Persist cleaned HTML back into active notes if compaction helped.
-        for (let i = 0; i < st.notes.length; i++) {
-          if (st.notes[i] && snapshot.notes[i] &&
-              st.notes[i].id === snapshot.notes[i].id &&
-              st.notes[i].html !== snapshot.notes[i].html) {
-            st.notes[i].html = snapshot.notes[i].html;
+      while (hasDirty() && canEdit()) {
+        // 1. Save structural changes (folders, tab order, titles, fontSize, deleted tabs)
+        if (st.dirtyIndex) {
+          const savedIndexSeq = st.indexSeq;
+          const deletedIds = [...pendingDeletedNoteIds];
+          status('Đang lưu danh sách tab...');
+
+          const res = await cloud.saveIndex(
+            st.folders,
+            st.notes,
+            st.structureRevision
+          );
+
+          if (res.indexRevision !== st.indexRevision + 1) {
+            needRemoteRefresh = true;
           }
+
+          st.structureRevision = Number(res.structureRevision) || st.structureRevision;
+          st.indexRevision = Number(res.indexRevision) || st.indexRevision;
+          st.globalRevision = Number(res.globalRevision) || st.globalRevision;
+
+          if (deletedIds.length) {
+            await localCache.deleteNotes(deletedIds);
+            deletedIds.forEach(id => pendingDeletedNoteIds.delete(id));
+          }
+
+          await localCache.writeWorkspace(st);
+
+          if (st.indexSeq === savedIndexSeq) {
+            st.dirtyIndex = false;
+          }
+          continue;
         }
-        revision = await cloud.save(snapshot, st.revision);
+
+        // 2. Save dirty note bodies one by one
+        if (st.dirtyNotes.size > 0) {
+          const noteId = st.dirtyNotes.values().next().value;
+          const n = st.notes.find(x => x.id === noteId);
+
+          if (!n || !n.loaded) {
+            st.dirtyNotes.delete(noteId);
+            continue;
+          }
+
+          if (noteId === st.current && st.mode === 'note') {
+            syncEditor();
+          }
+
+          const savedSeq = n._seq || 0;
+          const htmlToSave = String(n.html || '');
+          status(`Đang lưu "${(n.title || 'Tab').slice(0, 24)}"...`);
+
+          const res = await cloud.saveNote(
+            noteId,
+            htmlToSave,
+            n.noteRevision || 1
+          );
+
+          if (res.globalRevision !== st.globalRevision + 1) {
+            needRemoteRefresh = true;
+          }
+
+          if (res.noteRevision) {
+            n.noteRevision = Number(res.noteRevision);
+          } else {
+            n.noteRevision = (Number(n.noteRevision) || 1) + 1;
+          }
+          n.size = htmlToSave.length;
+
+          st.globalRevision = Number(res.globalRevision) || st.globalRevision;
+          st.indexRevision = Number(res.indexRevision) || st.indexRevision;
+
+          await localCache.writeNotes([{
+            id: n.id,
+            noteRevision: n.noteRevision,
+            html: htmlToSave
+          }]);
+          await localCache.writeWorkspace(st);
+
+          if ((n._seq || 0) === savedSeq) {
+            st.dirtyNotes.delete(noteId);
+          }
+          continue;
+        }
+
+        // 3. Save dictionary
+        if (st.dirtyDict) {
+          const savedDictSeq = st.dictSeq;
+          const dictSnapshot = structuredClone(st.dictionary);
+          status('Đang lưu Dictionary...');
+
+          const res = await cloud.saveDict(dictSnapshot, st.dictRevision);
+
+          if (res.globalRevision !== st.globalRevision + 1) {
+            needRemoteRefresh = true;
+          }
+
+          st.dictRevision = Number(res.dictRevision) || st.dictRevision;
+          st.globalRevision = Number(res.globalRevision) || st.globalRevision;
+
+          await localCache.writeWorkspace(st);
+          if (st.dictSeq === savedDictSeq) st.dirtyDict = false;
+          continue;
+        }
       }
 
-      st.revision = revision;
-
-      localCache.write({
-        ...snapshot,
-        revision
-      });
-
-      if (st.seq === savedSeq) {
-        st.dirty = false;
+      if (!hasDirty()) {
         status('Đã đồng bộ Google Sheets ✓');
-      } else {
-        status('Có thay đổi mới...');
-        timer = setTimeout(saveNow, 250);
       }
     } catch (e) {
       if (e.conflict) {
@@ -780,7 +1077,7 @@
       status(e.conflict
         ? 'Xung đột dữ liệu — cần tải lại'
         : e.payloadTooLarge
-          ? 'Vượt giới hạn 1,2 triệu Base64 — cần rút gọn dữ liệu'
+          ? 'Vượt giới hạn 5 triệu Base64 — cần rút gọn dữ liệu'
           : 'Lưu thất bại — kiểm tra kết nối');
 
       toast(
@@ -789,32 +1086,139 @@
       );
     } finally {
       st.saving = false;
+      if (hasDirty() && canEdit() && !st.blocked) {
+        timer = setTimeout(saveNow, 300);
+      } else if (needRemoteRefresh && canEdit() && !hasDirty() && !st.editDictionary) {
+        syncWithServer({ silent: true });
+      }
     }
   }
 
-  function applyData(data, { connected = true } = {}) {
-    Object.assign(st, {
-      notes: Array.isArray(data.notes) ? data.notes : [],
-      folders: Array.isArray(data.folders) ? data.folders : [],
-      dictionary: Array.isArray(data.dictionary)
-        ? data.dictionary : [],
-      revision: data.revision,
-      connected,
-      dirty: false,
-      blocked: false
+  function mergeNotesMetadata(remoteNotes) {
+    const oldById = new Map(st.notes.map(n => [n.id, n]));
+    const removedIds = [];
+    const remoteIds = new Set(remoteNotes.map(n => n.id));
+
+    for (const old of st.notes) {
+      if (!remoteIds.has(old.id)) {
+        removedIds.push(old.id);
+      }
+    }
+
+    st.notes = remoteNotes.map(item => {
+      const prev = oldById.get(item.id);
+      const rev = Number(item.noteRevision) || 1;
+      if (prev && prev.loaded && Number(prev.noteRevision) === rev) {
+        return {
+          ...item,
+          noteRevision: rev,
+          html: prev.html,
+          loaded: true
+        };
+      }
+      return {
+        id: item.id,
+        folderId: item.folderId || null,
+        title: item.title || 'Untitled',
+        fontSize: Number(item.fontSize) || 16,
+        noteRevision: rev,
+        updatedAt: item.updatedAt || 0,
+        size: Number(item.size) || 0,
+        html: '',
+        loaded: false
+      };
     });
 
-    st.editDictionary = false;
-    st.mode = 'empty';
-    collapsedFolders.clear();
+    return removedIds;
+  }
 
-    if (st.current &&
-        st.notes.some(n => n.id === st.current)) {
-      openNote(st.current);
+  async function selectInitialView() {
+    const preferred = getLastNoteId();
+    if (st.current && st.notes.some(n => n.id === st.current)) {
+      await openNote(st.current);
+    } else if (preferred && st.notes.some(n => n.id === preferred)) {
+      await openNote(preferred);
     } else if (st.notes.length) {
-      openNote(st.notes[0].id);
+      await openNote(st.notes[0].id);
     } else {
       openDict();
+    }
+  }
+
+  async function prefetchMissingNotes() {
+    if (prefetchRunning || !st.connected || !st.notes.length) return;
+    prefetchRunning = true;
+
+    try {
+      const cachedRevs = await localCache.readNoteRevisions();
+      const missing = st.notes
+        .filter(n => (cachedRevs.get(n.id) || 0) < (Number(n.noteRevision) || 1))
+        .map(n => n.id);
+
+      if (!missing.length) return;
+
+      const total = missing.length;
+      let done = 0;
+
+      while (missing.length && st.connected && !st.blocked) {
+        if (st.saving || hasDirty()) {
+          await new Promise(r => setTimeout(r, 1500));
+          continue;
+        }
+
+        const slice = missing.slice(0, 20);
+        let batch;
+        try {
+          batch = await cloud.loadNotesBatch(slice);
+        } catch {
+          break;
+        }
+
+        if (!batch.length) {
+          // Single note exceeded batch limit: fetch via chunked loadNote.
+          const singleId = missing.shift();
+          try {
+            const single = await cloud.loadNote(singleId);
+            await localCache.writeNotes([single]);
+            const target = st.notes.find(x => x.id === singleId);
+            if (target && !st.dirtyNotes.has(singleId)) {
+              target.html = single.html;
+              target.noteRevision = single.noteRevision;
+              target.loaded = true;
+            }
+            done++;
+          } catch {
+            // Skip for now; openNote will load it when clicked.
+          }
+          continue;
+        }
+
+        const fetchedSet = new Set(batch.map(b => b.id));
+        for (let i = missing.length - 1; i >= 0; i--) {
+          if (fetchedSet.has(missing[i])) missing.splice(i, 1);
+        }
+
+        await localCache.writeNotes(batch);
+        for (const item of batch) {
+          const target = st.notes.find(x => x.id === item.id);
+          if (target && !st.dirtyNotes.has(item.id)) {
+            target.html = item.html;
+            target.noteRevision = item.noteRevision;
+            target.loaded = true;
+          }
+        }
+
+        done += batch.length;
+        if (total > 3 && !hasDirty() && !st.saving) {
+          status(`Đang đồng bộ nền ${done}/${total} tab...`);
+        }
+      }
+
+      if (!hasDirty() && !st.saving && st.connected) {
+        status('Đã đồng bộ Google Sheets ✓');
+      }
+    } finally {
+      prefetchRunning = false;
     }
   }
 
@@ -822,23 +1226,25 @@
     if (syncing) return;
     syncing = true;
 
-    let cached = null;
-
     try {
+      // 1. Instant boot from IndexedDB on first startup
       if (!st.hasCache) {
-        cached = await localCache.read();
-        if (cached &&
-            Array.isArray(cached.notes) &&
-            Array.isArray(cached.dictionary)) {
+        const ws = await localCache.readWorkspace();
+        if (ws && Number(ws.schemaVersion) === 2 &&
+            Array.isArray(ws.notesIndex) && Array.isArray(ws.dictionary)) {
           st.hasCache = true;
-          applyData(cached, { connected: false });
+          st.folders = ws.folders || [];
+          st.dictionary = ws.dictionary || [];
+          st.globalRevision = Number(ws.globalRevision) || 0;
+          st.indexRevision = Number(ws.indexRevision) || 0;
+          st.structureRevision = Number(ws.structureRevision) || 0;
+          st.dictRevision = Number(ws.dictRevision) || 0;
+          mergeNotesMetadata(ws.notesIndex);
+
           enable(false);
+          await selectInitialView();
         }
       }
-
-      const knownRevision = st.hasCache
-        ? (cached ? cached.revision : st.revision)
-        : undefined;
 
       if (!silent) {
         status(st.hasCache
@@ -847,18 +1253,26 @@
       }
 
       await cloud.connect();
-      const data = await cloud.load(knownRevision);
+      const head = await cloud.meta();
 
-      if (data.unchanged) {
+      if (st.hasCache && head.globalRevision === st.globalRevision) {
         st.connected = true;
         st.blocked = false;
-        st.revision = data.revision;
         enable(true);
+        if (st.mode === 'note' && st.current) {
+          const active = note();
+          if (active && active.loaded) {
+            $('noteEditor').contentEditable = canEditNote() ? 'true' : 'false';
+          } else if (active && !active.loaded) {
+            await openNote(st.current);
+          }
+        }
         status('Đã đồng bộ (bộ nhớ đệm) ✓');
+        prefetchMissingNotes();
         return;
       }
 
-      if (st.dirty || st.editDictionary) {
+      if (hasDirty() || st.editDictionary) {
         st.blocked = true;
         enable(false);
         status('Có bản mới trên server — cần tải lại');
@@ -866,31 +1280,72 @@
         return;
       }
 
-      st.hasCache = true;
-      applyData(data, { connected: true });
-      enable(true);
-      await localCache.write({
-        notes: st.notes,
-        folders: st.folders,
-        dictionary: st.dictionary,
-        revision: st.revision
-      });
-      status('Đã đồng bộ Google Sheets ✓');
+      let removedIds = [];
+      let shouldReloadCurrent = false;
 
+      if (!st.hasCache || head.indexRevision !== st.indexRevision) {
+        const idx = await cloud.loadIndex();
+        st.folders = idx.folders;
+        removedIds = mergeNotesMetadata(idx.notes);
+        st.indexRevision = idx.indexRevision;
+        st.structureRevision = idx.structureRevision;
+        shouldReloadCurrent = true;
+      }
+
+      if (!st.hasCache || head.dictRevision !== st.dictRevision) {
+        const dictRes = await cloud.loadDict();
+        st.dictionary = dictRes.dictionary;
+        st.dictRevision = dictRes.dictRevision;
+        if (st.mode === 'dictionary') {
+          st.dictDraft = structuredClone(st.dictionary);
+          renderDict();
+        }
+      }
+
+      st.globalRevision = head.globalRevision;
+      st.hasCache = true;
+      st.connected = true;
+      st.blocked = false;
+
+      if (removedIds.length) {
+        await localCache.deleteNotes(removedIds);
+      }
+      await localCache.writeWorkspace(st);
+
+      enable(true);
+
+      if (shouldReloadCurrent || st.mode === 'empty') {
+        await selectInitialView();
+      } else if (st.mode === 'note' && st.current) {
+        const active = note();
+        $('noteEditor').contentEditable =
+          (active && active.loaded && canEditNote()) ? 'true' : 'false';
+      }
+
+      status('Đã đồng bộ Google Sheets ✓');
       if (silent) {
         toast('Đã cập nhật dữ liệu mới từ Google Sheets.');
       }
+
+      prefetchMissingNotes();
     } catch (e) {
       if (st.hasCache) {
         st.connected = false;
         enable(false);
-        status('Đang ngoại tuyến — chỉ đọc từ bộ nhớ đệm');
+        status(e.schemaMismatch
+          ? 'Backend Code.gs chưa lên v7.0 — chỉ đọc'
+          : 'Đang ngoại tuyến — chỉ đọc từ bộ nhớ đệm');
         if (!silent) {
-          toast('Không kết nối được server. Đang xem bản lưu tạm (chỉ đọc).');
+          toast(
+            e.schemaMismatch
+              ? e.message
+              : 'Không kết nối được server. Đang xem bản lưu tạm (chỉ đọc).',
+            e.schemaMismatch ? 9500 : 4200
+          );
         }
       } else {
         status('Không tải được dữ liệu');
-        toast(e.message || 'Lỗi kết nối');
+        toast(e.message || 'Lỗi kết nối', e.schemaMismatch ? 9500 : 4200);
       }
     } finally {
       syncing = false;
@@ -902,15 +1357,101 @@
   }
 
   // ==========================================
+  // EXPORT JSON BACKUP
+  // ==========================================
+
+  async function exportBackup() {
+    if (!st.hasCache && !st.connected) {
+      return toast('Chưa có dữ liệu để xuất.');
+    }
+
+    syncEditor();
+    status('Đang chuẩn bị bản sao lưu JSON...');
+
+    try {
+      const cachedNotes = await localCache.readAllNotes();
+      const cachedMap = new Map(cachedNotes.map(n => [n.id, n]));
+      const missingIds = [];
+
+      for (const n of st.notes) {
+        if (!n.loaded && !cachedMap.has(n.id)) {
+          missingIds.push(n.id);
+        }
+      }
+
+      if (missingIds.length && st.connected) {
+        while (missingIds.length) {
+          const slice = missingIds.slice(0, 20);
+          const batch = await cloud.loadNotesBatch(slice);
+          if (!batch.length) {
+            const singleId = missingIds.shift();
+            const single = await cloud.loadNote(singleId);
+            cachedMap.set(single.id, single);
+            await localCache.writeNotes([single]);
+            continue;
+          }
+          const fetched = new Set(batch.map(b => b.id));
+          for (let i = missingIds.length - 1; i >= 0; i--) {
+            if (fetched.has(missingIds[i])) missingIds.splice(i, 1);
+          }
+          for (const item of batch) cachedMap.set(item.id, item);
+          await localCache.writeNotes(batch);
+        }
+      }
+
+      const fullNotes = st.notes.map(n => {
+        const html = n.loaded
+          ? n.html
+          : (cachedMap.get(n.id)?.html || '');
+        return {
+          id: n.id,
+          folderId: n.folderId || null,
+          title: n.title,
+          fontSize: n.fontSize || 16,
+          html
+        };
+      });
+
+      const backup = {
+        app: 'Good Docs',
+        version: '7.1',
+        exportedAt: new Date().toISOString(),
+        folders: st.folders,
+        notes: fullNotes,
+        dictionary: st.dictionary
+      };
+
+      const blob = new Blob(
+        [JSON.stringify(backup, null, 2)],
+        { type: 'application/json;charset=utf-8' }
+      );
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `good-docs-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+
+      status(st.connected
+        ? 'Đã đồng bộ Google Sheets ✓'
+        : 'Đang ngoại tuyến — chỉ đọc từ bộ nhớ đệm');
+      toast('Đã tải xuống file sao lưu JSON.');
+    } catch (e) {
+      toast(e.message || 'Xuất sao lưu thất bại.');
+    }
+  }
+
+  // ==========================================
   // FOLDER MANAGEMENT
   // ==========================================
 
   function createFolder() {
-    if (!st.connected || st.blocked)
-      return toast('Chưa thể chỉnh sửa dữ liệu.');
+    if (!canEdit()) return toast('Chưa thể chỉnh sửa dữ liệu.');
 
-    if (st.folders.length >= 100)
-      return toast('Tối đa 100 folder.');
+    if (st.folders.length >= 200)
+      return toast('Tối đa 200 folder.');
 
     const raw = prompt('Tên folder mới:', 'English');
     if (raw === null) return;
@@ -923,12 +1464,11 @@
     collapsedFolders.delete(folder.id);
 
     list();
-    mark();
+    markIndex({ immediate: true });
   }
 
   function renameFolder(id) {
-    if (!canEdit())
-      return toast('Chưa thể chỉnh sửa dữ liệu.');
+    if (!canEdit()) return toast('Chưa thể chỉnh sửa dữ liệu.');
 
     const folder = st.folders.find(f => f.id === id);
     if (!folder) return;
@@ -941,12 +1481,11 @@
 
     folder.name = name;
     list();
-    mark();
+    markIndex({ immediate: true });
   }
 
   function deleteFolder(id) {
-    if (!canEdit())
-      return toast('Chưa thể chỉnh sửa dữ liệu.');
+    if (!canEdit()) return toast('Chưa thể chỉnh sửa dữ liệu.');
 
     const folder = st.folders.find(f => f.id === id);
     if (!folder) return;
@@ -963,7 +1502,7 @@
     collapsedFolders.delete(id);
 
     list();
-    mark();
+    markIndex({ immediate: true });
   }
 
   // ==========================================
@@ -971,14 +1510,12 @@
   // ==========================================
 
   function createNote(folderId = null) {
-    if (!st.connected || st.blocked)
-      return toast('Chưa thể chỉnh sửa dữ liệu.');
+    if (!canEdit()) return toast('Chưa thể chỉnh sửa dữ liệu.');
 
-    if (st.notes.length >= 250)
-      return toast('Tối đa 250 ghi chú.');
+    if (st.notes.length >= 2000)
+      return toast('Tối đa 2.000 ghi chú.');
 
-    if (folderId &&
-        !st.folders.some(f => f.id === folderId)) return;
+    if (folderId && !st.folders.some(f => f.id === folderId)) return;
 
     if (st.editDictionary &&
         !confirm('Bỏ thay đổi Dictionary chưa Save?')) return;
@@ -993,22 +1530,49 @@
       folderId,
       title: title.trim().slice(0, 160) || 'Ghi chú mới',
       html: '',
-      fontSize: 16
+      fontSize: 16,
+      noteRevision: 1,
+      updatedAt: Date.now(),
+      size: 0,
+      loaded: true
     };
 
     st.notes.unshift(n);
     if (folderId) collapsedFolders.delete(folderId);
 
+    localCache.writeNotes([n]);
     openNote(n.id);
-    mark();
+    markIndex({ immediate: true });
+  }
+
+  function toggleNoteEdit() {
+    if (!canEdit()) return toast('Chưa thể chỉnh sửa dữ liệu.');
+
+    if (st.editNote) {
+      syncEditor();
+      if (hasDirty()) saveNow();
+      st.editNote = false;
+      enable(true);
+      toast('Đã tắt chế độ chỉnh sửa (Edit OFF).');
+      return;
+    }
+
+    st.editNote = true;
+    enable(true);
+    const active = note();
+    if (active && active.loaded) {
+      $('noteEditor').focus({ preventScroll: true });
+    }
   }
 
   function deleteNote() {
     const n = note();
-    if (!n || !canEdit()) return;
+    if (!n || !canEditNote()) return;
 
     if (!confirm(`Xóa tab “${n.title}”?`)) return;
 
+    st.dirtyNotes.delete(n.id);
+    pendingDeletedNoteIds.add(n.id);
     st.notes = st.notes.filter(x => x.id !== n.id);
     st.current = null;
     st.mode = 'empty';
@@ -1016,12 +1580,12 @@
     if (st.notes.length) openNote(st.notes[0].id);
     else openDict();
 
-    mark();
+    markIndex({ immediate: true });
   }
 
   function renameNote() {
     const n = note();
-    if (!n || !canEdit()) return;
+    if (!n || !canEditNote()) return;
 
     const raw = prompt('Đổi tên tab:', n.title);
     if (raw === null) return;
@@ -1033,19 +1597,21 @@
     $('noteTitle').value = title;
     $('pageTitle').textContent = title;
     list();
-    mark();
+    markIndex({ immediate: true });
   }
 
   function formatNoteText(command) {
-    if (st.mode !== 'note' || !canEdit()) return;
+    const active = note();
+    if (st.mode !== 'note' || !canEditNote() || !active?.loaded) return;
     $('noteEditor').focus({ preventScroll: true });
     if (!document.execCommand(command, false)) return;
     syncEditor();
-    mark();
+    markNote();
   }
 
   function colorNoteText(color) {
-    if (st.mode !== 'note' || !canEdit()) return;
+    const active = note();
+    if (st.mode !== 'note' || !canEditNote() || !active?.loaded) return;
 
     const editor = $('noteEditor');
     const selection = window.getSelection();
@@ -1061,23 +1627,19 @@
       return toast('Không thể đổi màu chữ cho vùng đã chọn.');
     }
 
-    // Reveal the applied color independently of selection rendering.
     if (selection.rangeCount) selection.collapseToEnd();
     syncEditor();
-    mark();
+    markNote();
   }
 
   function fontNote(step) {
     const n = note();
-    if (!n || !canEdit()) return;
+    if (!n || !canEditNote()) return;
 
-    n.fontSize = Math.min(
-      32, Math.max(12, (n.fontSize || 16) + step)
-    );
-
+    n.fontSize = Math.min(32, Math.max(12, (n.fontSize || 16) + step));
     $('noteEditor').style.fontSize = n.fontSize + 'px';
     $('noteFontSize').textContent = n.fontSize + 'px';
-    mark();
+    markIndex();
   }
 
   // ==========================================
@@ -1089,9 +1651,7 @@
     host.replaceChildren();
 
     const q = $('searchWord').value.trim().toLocaleLowerCase();
-    const words = st.editDictionary
-      ? st.dictDraft : st.dictionary;
-
+    const words = st.editDictionary ? st.dictDraft : st.dictionary;
     let count = 0;
 
     for (const w of words) {
@@ -1099,7 +1659,6 @@
           .toLocaleLowerCase().includes(q)) continue;
 
       count++;
-
       const tr = document.createElement('tr');
 
       for (const key of ['english', 'vietnamese']) {
@@ -1135,7 +1694,6 @@
       }
 
       const action = document.createElement('td');
-
       if (st.editDictionary) {
         const btn = document.createElement('button');
         btn.type = 'button';
@@ -1160,8 +1718,7 @@
   }
 
   function toggleEdit() {
-    if (!st.connected || st.blocked)
-      return toast('Chưa thể chỉnh sửa dữ liệu.');
+    if (!canEdit()) return toast('Chưa thể chỉnh sửa dữ liệu.');
 
     if (st.editDictionary &&
         !confirm('Tắt Edit sẽ bỏ thay đổi chưa Save. Tiếp tục?')) {
@@ -1171,9 +1728,7 @@
     st.editDictionary = !st.editDictionary;
     st.dictDraft = structuredClone(st.dictionary);
 
-    $('editToggle').textContent =
-      st.editDictionary ? 'Edit ON' : 'Edit OFF';
-
+    $('editToggle').textContent = st.editDictionary ? 'Edit ON' : 'Edit OFF';
     $('dictSave').disabled = !st.editDictionary;
     $('addRow').disabled = !st.editDictionary;
     selectedDictCell = null;
@@ -1195,13 +1750,11 @@
     $('searchWord').value = '';
     renderDict();
 
-    $('dictBody')
-      .querySelector('[contenteditable="true"]')
-      ?.focus();
+    $('dictBody').querySelector('[contenteditable="true"]')?.focus();
   }
 
   function saveDictionary() {
-    if (!st.editDictionary || st.blocked) return;
+    if (!st.editDictionary || !canEdit()) return;
 
     if (st.dictDraft.length > 5000)
       return toast('Dictionary tối đa 5.000 từ.');
@@ -1222,14 +1775,11 @@
     $('addRow').disabled = true;
 
     renderDict();
-    mark();
-    saveNow();
+    markDict();
   }
 
   function dictFont(step) {
-    st.dictFont = Math.min(
-      32, Math.max(12, st.dictFont + step)
-    );
+    st.dictFont = Math.min(32, Math.max(12, st.dictFont + step));
     renderDict();
   }
 
@@ -1273,7 +1823,7 @@
     if (!english || !vietnamese)
       return toast('Hãy điền tiếng Anh và nghĩa tiếng Việt.');
 
-    if (!st.connected || st.blocked)
+    if (!canEdit())
       return toast('Chưa thể lưu dữ liệu.');
 
     if (st.editDictionary)
@@ -1291,10 +1841,9 @@
     });
 
     $('wordModal').classList.add('hidden');
-
     if (st.mode === 'dictionary') renderDict();
 
-    mark();
+    markDict();
     toast('Đã thêm từ vào Dictionary.');
   }
 
@@ -1303,7 +1852,8 @@
   // ==========================================
 
   function pasteRichText(e) {
-    if (!st.connected || st.blocked) return;
+    const active = note();
+    if (!canEditNote() || !active?.loaded) return;
 
     const clipboard = e.clipboardData;
     if (!clipboard) return;
@@ -1317,17 +1867,13 @@
     editor.focus();
 
     if (html && html.trim()) {
-      document.execCommand(
-        'insertHTML', false, sanitize(html)
-      );
+      document.execCommand('insertHTML', false, sanitize(html));
     } else {
-      document.execCommand(
-        'insertText', false, text
-      );
+      document.execCommand('insertText', false, text);
     }
 
     syncEditor();
-    mark();
+    markNote();
   }
 
   // ==========================================
@@ -1337,8 +1883,10 @@
   function bind() {
     $('newNote').onclick = () => createNote(null);
     $('newFolder').onclick = createFolder;
+    $('noteEditToggle').onclick = toggleNoteEdit;
     $('renameNote').onclick = renameNote;
     $('deleteNote').onclick = deleteNote;
+    $('exportBackup').onclick = exportBackup;
 
     $('dictionaryNav').onclick = openDict;
 
@@ -1350,17 +1898,19 @@
 
     $('noteTitle').oninput = () => {
       const n = note();
-      if (!n) return;
+      if (!n || !canEditNote()) return;
 
       n.title = $('noteTitle').value.slice(0, 160);
       $('pageTitle').textContent = n.title;
       list();
-      mark();
+      markIndex();
     };
 
     $('noteEditor').addEventListener('input', () => {
+      const active = note();
+      if (!canEditNote() || !active?.loaded) return;
       syncEditor();
-      mark();
+      markNote();
     });
 
     $('noteEditor').addEventListener('paste', pasteRichText);
@@ -1370,17 +1920,10 @@
     $('noteUnderline').onclick = () => formatNoteText('underline');
     $('noteIncrease').onclick = () => fontNote(2);
     $('noteDecrease').onclick = () => fontNote(-2);
-    $('noteTextGreen').onclick = () => {
-      colorNoteText('#3fb950');
-    };
-    $('noteTextOrange').onclick = () => {
-      colorNoteText('#d97745');
-    };
-    $('noteTextReset').onclick = () => {
-      colorNoteText('#f4f5f9');
-    };
+    $('noteTextGreen').onclick = () => colorNoteText('#3fb950');
+    $('noteTextOrange').onclick = () => colorNoteText('#d97745');
+    $('noteTextReset').onclick = () => colorNoteText('#f4f5f9');
 
-    // Keep the editor selection when a formatting button is clicked.
     for (const id of [
       'noteBold',
       'noteItalic',
@@ -1416,15 +1959,8 @@
       e.preventDefault();
 
       const menu = $('contextMenu');
-
-      menu.style.left = Math.max(
-        8, Math.min(e.clientX, innerWidth - 220)
-      ) + 'px';
-
-      menu.style.top = Math.max(
-        8, Math.min(e.clientY, innerHeight - 55)
-      ) + 'px';
-
+      menu.style.left = Math.max(8, Math.min(e.clientX, innerWidth - 220)) + 'px';
+      menu.style.top = Math.max(8, Math.min(e.clientY, innerHeight - 55)) + 'px';
       menu.classList.remove('hidden');
     });
 
@@ -1457,15 +1993,14 @@
         hideContext();
       }
 
-      if ((e.ctrlKey || e.metaKey) &&
-          e.key.toLowerCase() === 's') {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
         saveNow();
       }
     });
 
     window.addEventListener('beforeunload', e => {
-      if (st.dirty) {
+      if (hasDirty()) {
         e.preventDefault();
         e.returnValue = '';
       }
@@ -1473,16 +2008,16 @@
 
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'hidden') {
-        if (st.dirty && canEdit()) saveNow();
+        if (hasDirty() && canEdit()) saveNow();
         return;
       }
 
       if (document.visibilityState === 'visible') {
         if (!st.connected) {
           syncWithServer({ silent: false });
-        } else if (st.dirty && canEdit() && !st.saving) {
+        } else if (hasDirty() && canEdit() && !st.saving) {
           saveNow();
-        } else if (!st.dirty && !st.saving &&
+        } else if (!hasDirty() && !st.saving &&
                    !st.blocked && !st.editDictionary) {
           syncWithServer({ silent: true });
         }
@@ -1492,7 +2027,7 @@
     window.addEventListener('online', () => {
       if (!st.connected) {
         syncWithServer({ silent: false });
-      } else if (st.dirty && canEdit() && !st.saving) {
+      } else if (hasDirty() && canEdit() && !st.saving) {
         saveNow();
       }
     });
@@ -1504,7 +2039,9 @@
 
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => {
-      navigator.serviceWorker.register('./sw.js').catch(() => {});
+      navigator.serviceWorker.register('./sw.js', {
+        updateViaCache: 'none'
+      }).catch(() => {});
     });
   }
 
@@ -1512,5 +2049,4 @@
   enable(false);
   status('Đang tải dữ liệu...');
   connect();
-
 })();

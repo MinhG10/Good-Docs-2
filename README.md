@@ -1,4 +1,4 @@
-# Good Docs v6.1 — GitHub Pages + Google Apps Script + Google Sheets
+# Good Docs v7.1 — GitHub Pages + Google Apps Script + Google Sheets
 
 Website frontend chạy **trên GitHub Pages**, Google Sheets là database, Apps Script là API trung gian. Không cần OAuth Client ID trên frontend, không cần đăng nhập Google khi sử dụng Good Docs.
 
@@ -66,15 +66,16 @@ https://script.google.com/macros/s/XXXXX/exec?action=meta&callback=GoodDocsCallb
 
 Kết quả trả về JavaScript dạng `GoodDocsCallbacks.test({"ok":true,"meta":...});`. Đây là JSONP, không phải JSON thuần. Nếu báo `Sorry, unable to open the file...`, hãy kiểm tra Apps Script deployment và chế độ Anyone.
 
-## Cơ chế đọc / ghi và xử lý 50.000 ký tự / ô
+## Cơ chế lưu trữ v7.0 (Per-Note Storage & Delta Sync)
 
 - **Đọc dữ liệu:** sử dụng JSONP `doGet`, tránh lỗi CORS khi website GitHub Pages lấy kết quả từ Apps Script.
-- **Ghi dữ liệu:** submit biểu mẫu HTML POST vào iframe ẩn, `doPost` ghi lên Google Sheets. Trình duyệt **không thể đọc trực tiếp phản hồi iframe**; `sheets.js` truy vấn `doGet?action=receipt` để chỉ xác nhận sau khi server ghi hoàn tất.
-- Snapshot của Notes và Dictionary được mã hóa UTF-8 → Base64 và chia thành nhiều phần mỗi ô tối đa **30.000 ký tự** trong sheet `Data_A`/`Data_B`, thấp hơn 50.000 ký tự mỗi ô.
-- `Dictionary_A`/`Dictionary_B` có hai cột đầu English / Tiếng Việt để tiện xem bằng Google Sheets. Hai sheet là các bản luân phiên (active/inactive); dữ liệu JSON snapshot mới là nguồn dữ liệu chính.
-- Kiểm tra `revision` được thực hiện trong `LockService` ở backend để phát hiện ghi đè đồng thời. Bản trước vẫn còn trong slot còn lại (chỉ giữ tối đa một bản trước).
-- Phiên bản mẫu giới hạn mỗi lần lưu tối đa **1.200.000 ký tự Base64** (khoảng 900KB nhị phân trước mã hóa), 250 Notes, 5.000 từ. Giới hạn này có thể điều chỉnh nhưng Apps Script/Sheets có quota và thời gian xử lý thực tế; đây không phải hệ thống lưu tài liệu lớn vô hạn.
-- Dùng **Xuất JSON** để sao lưu định kỳ. Nếu thấy xung đột, xuất JSON trước rồi tải lại.
+- **Ghi dữ liệu:** submit biểu mẫu HTML POST vào iframe ẩn (`saveNote`, `saveIndex`, `saveDict`), `sheets.js` truy vấn `doGet?action=receipt` để xác nhận sau khi server ghi hoàn tất.
+- **Lưu theo từng tab (`V2_Index`, `V2_Notes`, `V2_Dict_Data`, `V2_Dict`, `V2_Meta`):**
+  - `V2_Index` chỉ chứa danh sách folder và metadata của từng tab (tiêu đề, cỡ chữ, `noteRevision`), tách biệt khỏi nội dung HTML.
+  - `V2_Notes` lưu riêng nội dung từng tab theo `noteId` (mã hóa UTF-8 → Base64, tự chia từng phần **30.000 ký tự/ô** nếu tab dài). Khi sửa tab nào, app chỉ gửi/cập nhật đúng tab đó.
+  - Khi mở app, dữ liệu hiển thị tức thì từ **IndexedDB** (`good-docs-v7`), chỉ kiểm tra `action=meta` và tải đúng những tab có `noteRevision` mới hơn (kèm tải ngầm các tab còn lại).
+- **Chuyển đổi an toàn từ v5/v6 (`Data_A`/`Data_B`):** Lần chạy đầu tiên của `apps-script/Code.gs` v7.0 tự động đọc snapshot v1 hiện có để khởi tạo bảng `V2_*` mà **không xóa hay ghi đè** `Settings`, `Data_A`, `Data_B`, `Dictionary_A`, `Dictionary_B`.
+- Hỗ trợ tới **2.000 Notes** (mỗi ghi chú tối đa 5.000.000 ký tự Base64) và **5.000 từ** Dictionary. Dùng nút **Sao lưu JSON** ở góc dưới sidebar để tải bản sao lưu định kỳ.
 
 ## Lưu ý quan trọng
 
